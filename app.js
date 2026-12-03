@@ -21,8 +21,10 @@ const state = {
   forwardCache: {},
   sectorMomentum: null,
   flowCache: {},
-  flowType: "industry",
   sentiment: null,
+  leaders: null,
+  leadersDay: null,
+  leaderIntraday: {},
 };
 
 function showToast(message) {
@@ -53,7 +55,7 @@ async function loadDataset(end, { silent } = {}) {
   picker.max = new Date().toISOString().slice(0, 10);
   picker.value = `${state.endDate.slice(0, 4)}-${state.endDate.slice(4, 6)}-${state.endDate.slice(6, 8)}`;
   $("#history-today").disabled = data.days[data.days.length - 1].date === data.days[data.days.length - 1].date && !end ? true : false;
-  renderLeaders();
+  renderLeaderChips();
   renderBoard();
   loadDailySummary(state.endDate);
 }
@@ -521,7 +523,7 @@ function openStaircase(name) {
 
 
 // ---------- 板块领先度 ----------
-function renderLeaders() {
+function renderLeaderChips() {
   const totals = cumulativeCounts();
   const top = Object.entries(totals).sort((a, b) => b[1] - a[1]).slice(0, 5);
   $("#leader-chips").innerHTML = top.map(([name, count], i) => `<button class="leader-chip" data-name="${esc(name)}"><b>${String(i + 1).padStart(2, "0")}</b>${esc(name)}<i>${count}</i></button>`).join("");
@@ -625,87 +627,6 @@ async function openSectorDetail(name) {
   }
 }
 
-// ---------- 板块资金流向 ----------
-async function loadCapitalFlow(type, force) {
-  const key = type || "industry";
-  if (state.flowCache[key] && !force) return state.flowCache[key];
-  const response = await fetch(`/api/capital-flow?type=${key}`, { cache: "no-store" });
-  const data = await response.json();
-  if (!response.ok || !data.ok) throw new Error(data.notice || "资金流向暂不可用");
-  state.flowCache[key] = data;
-  return data;
-}
-
-function flowRow(item, i, maxAbs, dir) {
-  const w = Math.max(6, Math.round(Math.abs(item.netInflow) / maxAbs * 100));
-  const net = `${item.netInflow > 0 ? "+" : ""}${item.netInflow} 亿`;
-  return `<button class="flow-row" data-code="${esc(item.code)}" data-name="${esc(item.name)}" title="点击查看近 5 日资金流向趋势"><span class="flow-rank">${String(i + 1).padStart(2, "0")}</span><span class="flow-name">${esc(item.name)}</span><span class="flow-bar"><i class="${dir}" style="width:${w}%"></i></span><span class="flow-net ${dir === "in" ? "up" : "down"}">${net}</span><span class="flow-pct ${item.pct >= 0 ? "up" : "down"}">${item.pct > 0 ? "+" : ""}${item.pct}%</span></button>`;
-}
-
-async function openFlowDetail(code, name) {
-  dialogFrame("CAPITAL FLOW", `${esc(name)} · 资金流向`, "正在读取近 5 日资金流向……", `<p class="empty-lane board-loading">正在读取资金流历史……</p>`);
-  try {
-    const response = await fetch(`/api/capital-flow-history?code=${encodeURIComponent(code)}&type=${state.flowType}`, { cache: "no-store" });
-    const data = await response.json();
-    if (!response.ok || !data.ok) throw new Error(data.notice || "资金流历史暂不可用");
-    const days = data.days || [];
-    if (!days.length) throw new Error("暂无资金流历史数据");
-    const maxAbs = Math.max(...days.map(d => Math.abs(d.main)), 0.01);
-    const inDays = days.filter(d => d.main > 0).length;
-    const bars = days.map(d => {
-      const w = Math.max(4, Math.round(Math.abs(d.main) / maxAbs * 100));
-      const cls = d.main >= 0 ? "up" : "down";
-      return `<div class="flowhist-row"><span class="flowhist-date">${esc(String(d.date).slice(5))}${d.intraday ? "<i>盘中</i>" : ""}</span><span class="flowhist-track"><i class="${cls}" style="width:${w}%"></i></span><span class="flowhist-net ${cls}">${d.main > 0 ? "+" : ""}${d.main} 亿</span></div>`;
-    }).join("");
-    const total = Number(data.total ?? days.reduce((s, d) => s + d.main, 0));
-    const html = `
-      <div class="analysis-summary">
-        <div><span>近 ${days.length} 日累计</span><strong class="${total >= 0 ? "up" : "down"}">${total > 0 ? "+" : ""}${total.toFixed(2)} 亿</strong></div>
-        <div><span>净流入天数</span><strong>${inDays} / ${days.length}</strong></div>
-        <div><span>口径</span><strong>${esc(state.flowType === "concept" ? "概念板块" : "行业板块")}</strong></div>
-      </div>
-      <div class="flowhist">${bars}</div>
-      <p class="analysis-foot-note">${esc(data.source || "主力净流入 = 超大单 + 大单净额")} · ${days.some(d => d.intraday) ? "末位为当日盘中延时值，收盘后复核 · " : ""}不构成投资建议</p>`;
-    dialogFrame("CAPITAL FLOW", `${esc(data.name || name)} · 资金流向`, `近 ${days.length} 个交易日 · 更新于 ${esc(data.fetchedAt || "")}`, html);
-  } catch (error) {
-    dialogFrame("CAPITAL FLOW", `${esc(name)} · 资金流向`, "", `<p class="empty-lane board-loading">${esc(error.message)}</p>`);
-  }
-}
-
-async function renderCapitalFlow() {
-  const board = $("#board");
-  $("#board-title").textContent = "板块资金流向";
-  $("#board-eyebrow").textContent = "CAPITAL FLOW · 主力净流入排行";
-  const key = state.flowType;
-  if (!state.flowCache[key]) board.innerHTML = `<p class="empty-lane board-loading">正在读取板块资金流向……</p>`;
-  let data;
-  try {
-    data = await loadCapitalFlow(key);
-  } catch (error) {
-    if (state.view !== "flow") return;
-    board.innerHTML = `<p class="empty-lane board-loading">${esc(error.message)}<br>点击「刷新行情」重试。</p>`;
-    return;
-  }
-  if (state.view !== "flow") return;
-  const all = [...(data.inflows || []), ...(data.outflows || [])];
-  const maxAbs = Math.max(...all.map(x => Math.abs(x.netInflow)), 1);
-  board.innerHTML = `<div class="flow-panel">
-    <div class="flow-toolbar">
-      <div class="flow-toggle">${[["industry", "行业板块"], ["concept", "概念板块"]].map(([v, label]) => `<button class="${key === v ? "is-active" : ""}" data-flow-type="${v}">${label}</button>`).join("")}</div>
-      <span class="flow-note">${esc(data.boardLabel)} · 主力净流入 = 超大单 + 大单净额${data.isIntraday ? " · 盘中延时数据" : " · 收盘数据"}</span>
-    </div>
-    <div class="flow-columns">
-      <section class="flow-col"><header><strong>资金流入 Top 10</strong><span>主力净流入</span></header>${(data.inflows || []).map((x, i) => flowRow(x, i, maxAbs, "in")).join("")}</section>
-      <section class="flow-col"><header><strong>资金流出 Top 10</strong><span>主力净流出</span></header>${(data.outflows || []).map((x, i) => flowRow(x, i, maxAbs, "out")).join("")}</section>
-    </div>
-    <p class="analysis-foot-note">${esc(data.source)} · 更新于 ${esc(data.fetchedAt)} · 不构成投资建议</p>
-  </div>`;
-  $$("[data-flow-type]").forEach(b => b.addEventListener("click", () => {
-    state.flowType = b.dataset.flowType;
-    renderCapitalFlow();
-  }));
-  $$("#board .flow-row").forEach(b => b.addEventListener("click", () => openFlowDetail(b.dataset.code, b.dataset.name)));
-}
 
 // ---------- 指数行情条 ----------
 function renderTicker(indices = []) {
@@ -1062,16 +983,294 @@ async function loadSentiment(force) {
   return data;
 }
 
+// ---------- 高标龙头跟踪（带动性 / 板块资金迁移 / 全市场热门票 / 分时叠加） ----------
+async function loadLeaders(force) {
+  if (state.leaders && !force) return state.leaders;
+  const response = await fetch("/api/leader-tracking?days=15", { cache: "no-store" });
+  const data = await response.json();
+  if (!response.ok || !data.ok) throw new Error(data.notice || "高标龙头暂不可用");
+  state.leaders = data;
+  return data;
+}
+
+async function loadLeaderIntraday(day, codes) {
+  const key = `${day}:${codes.join(",")}`;
+  if (state.leaderIntraday[key]) return state.leaderIntraday[key];
+  const response = await fetch(`/api/leader-intraday?date=${day}&codes=${codes.join(",")}`, { cache: "no-store" });
+  const data = await response.json();
+  if (!response.ok || !data.ok) throw new Error(data.notice || "分时对比暂不可用");
+  state.leaderIntraday[key] = data;
+  return data;
+}
+
+const LEADER_LEVEL_STYLE = { "在位": "lv-on", "新周期": "lv-new", "分歧": "lv-warn", "退位": "lv-off" };
+const DRIVE_COLORS = { anchor: "#d92d20", same: "#f79009", cross: "#0a84ff", out: "#86868b" };
+function fmtSeal(v) { const s = String(v || "").replace(":", "").padStart(6, "0"); return /^\d{6}$/.test(s) ? s.slice(0, 2) + ":" + s.slice(2, 4) : "--"; }
+
+function leaderSwitchHTML(sw) {
+  const out = sw.out.map(f => `<b>${esc(f.name)}</b>(${f.lbc}板·${esc(f.sector)})`).join("、") || "—";
+  const into = sw.in.map(f => `<b>${esc(f.name)}</b>(${f.lbc}板·${esc(f.sector)})`).join("、") || "—（高度断层，无新旗）";
+  const rel = esc(sw.relation);
+  const relClass = rel.includes("同题材") ? "sw-same" : rel.includes("断层") ? "sw-gap" : "sw-cross";
+  return `<div class="switch-item">
+    <time>${fmtDate(sw.date)} <small>${esc(sw.weekday || "")}</small></time>
+    <div class="switch-body">
+      <span class="switch-badge ${relClass}">${rel}</span>
+      <p><del>${out}</del> 退位（${sw.outMaxLbc}板顶）　→　${into} 接旗（${sw.inMaxLbc}板顶${sw.heightDrop >= 2 ? `，高度降 ${sw.heightDrop} 档` : ""}）</p>
+    </div>
+  </div>`;
+}
+
+function driveGradeClass(score) {
+  if (score >= 75) return "dg-strong";
+  if (score >= 50) return "dg-mid";
+  if (score >= 30) return "dg-weak";
+  return "dg-solo";
+}
+
+// 带动性评分卡：一个分数 + 四个维度 + 龙头封板时间
+function driveCardHTML(drive) {
+  if (!drive) return `<div class="drive-card"><p class="empty-lane">当日无龙头带动数据</p></div>`;
+  const a = drive.anchor || {};
+  const score = drive.score || 0;
+  const dims = [
+    { k: "跟风广度", v: drive.totalFollow || 0, max: 10, unit: "只", w: Math.min(100, (drive.totalFollow || 0) * 10) },
+    { k: "同题材", v: drive.sameTheme || 0, max: 8, unit: "只", w: Math.min(100, (drive.sameTheme || 0) * 12.5) },
+    { k: "跨题材", v: drive.crossTheme || 0, max: 8, unit: "只", w: Math.min(100, (drive.crossTheme || 0) * 12.5) },
+    { k: "板块扩散", v: drive.sectorSpread || 0, max: 6, unit: "个", w: Math.min(100, (drive.sectorSpread || 0) * 16.7) },
+  ];
+  const bar = d => `<div class="drive-dim"><span>${d.k}</span><div class="drive-dim-track"><i style="width:${d.w}%;background:${d.k === "跨题材" ? DRIVE_COLORS.cross : d.k === "同题材" ? DRIVE_COLORS.same : "var(--cyan)"}"></i></div><b>${d.v}${d.unit}</b></div>`;
+  return `<div class="drive-card">
+    <div class="drive-head">
+      <div class="drive-score ${driveGradeClass(score)}"><strong>${score}</strong><small>带动评分</small></div>
+      <div class="drive-anchor">
+        <span>当日龙头 · ${esc(a.tag || (a.lbc + "板"))}</span>
+        <b>${esc(a.name || "—")} <em>${a.lbc || 0}板</em></b>
+        <small>${esc(a.sector || "")} · 首封 ${esc(drive.anchorSeal || "--")} · 封单 ${a.fund ? (a.fund / 1e8).toFixed(1) + "亿" : "--"}</small>
+      </div>
+      <div class="drive-grade ${driveGradeClass(score)}">${esc(drive.grade || "")}</div>
+    </div>
+    <div class="drive-dims">${dims.map(bar).join("")}</div>
+    <div class="drive-ladder">梯队承接 · 2板 <b>${drive.ladder ? drive.ladder.l2 : 0}</b> 只 / 3板 <b>${drive.ladder ? drive.ladder.l3 : 0}</b> 只 / 4板+ <b>${drive.ladder ? drive.ladder.l4 : 0}</b> 只</div>
+  </div>`;
+}
+
+// 带动链时间轴：按封板时间把龙头和跟风排成一条链，直观看到"谁先封、谁跟上"
+function driveChainHTML(drive) {
+  const chain = (drive && drive.chain) || [];
+  const a = (drive && drive.anchor) || {};
+  const nodes = [
+    { code: a.code, name: a.name, lbc: a.lbc, sector: a.sector, seal: drive.anchorSeal, leadMin: 0, same: true, anchor: true },
+    ...chain,
+  ];
+  if (!nodes.length || !nodes[0].name) return `<p class="empty-lane">当日无带动链</p>`;
+  return `<div class="chain-track">${nodes.map((n, i) => {
+    const cls = n.anchor ? "chain-anchor" : n.same ? "chain-same" : "chain-cross";
+    const lead = n.anchor ? "龙头首封" : (n.leadMin == null ? "跟随" : `+${n.leadMin}分`);
+    return `<div class="chain-node ${cls}">
+      <div class="chain-dot"></div>
+      <div class="chain-time"><b>${esc(n.seal || "--")}</b><small>${lead}</small></div>
+      <div class="chain-stock"><b>${esc(n.name)}</b><small>${n.lbc}板 · ${esc(n.sector || "")}</small></div>
+      ${i < nodes.length - 1 ? `<div class="chain-link"></div>` : ""}
+    </div>`;
+  }).join("")}</div>${drive.chainTruncated ? `<p class="chain-more">仅显示前 8 只跟风，完整名单见下方热门票全景</p>` : ""}`;
+}
+
+// 板块资金迁移热力图：近 15 日 × 板块，颜色深浅 = 涨停家数，角标 = 最高连板
+function sectorFlowHTML(flow) {
+  const sectors = (flow && flow.sectors) || [];
+  const matrix = (flow && flow.matrix) || [];
+  if (!sectors.length || !matrix.length) return `<p class="empty-lane">板块资金数据暂不可用</p>`;
+  const heatColor = n => {
+    if (!n) return "transparent";
+    const a = Math.min(0.88, 0.12 + n * 0.07);
+    return `rgba(217,45,32,${a.toFixed(2)})`;
+  };
+  const head = matrix.map(m => `<th title="${fmtDate(m.date)} ${esc(m.weekday)}"><span>${m.date.slice(4, 6)}/${m.date.slice(6)}</span><small>${esc(m.weekday || "").replace("周", "")}</small></th>`).join("");
+  const rows = sectors.map(sec => {
+    const cells = matrix.map(m => {
+      const c = m.cells && m.cells[sec];
+      if (!c) return `<td class="sf-cell"><span class="sf-box sf-zero">·</span></td>`;
+      const hi = c.maxLbc >= 3 ? " sf-hi" : "";
+      return `<td class="sf-cell" title="${esc(sec)} ${fmtDate(m.date)}：${c.count}家涨停，最高${c.maxLbc}板${c.leaders && c.leaders.length ? "（" + esc(c.leaders.join("、")) + "）" : ""}"><span class="sf-box${hi}" style="background:${heatColor(c.count)}">${c.count}${c.maxLbc >= 3 ? `<i>${c.maxLbc}</i>` : ""}</span></td>`;
+    }).join("");
+    return `<tr><th class="sf-rowname">${esc(sec)}</th>${cells}</tr>`;
+  }).join("");
+  // 每日第一主线：每天取涨停家数最多的板块，连成主线切换链
+  const mains = matrix.map(m => {
+    let top = null;
+    Object.entries(m.cells || {}).forEach(([sec, c]) => { if (!top || c.count > top.c) top = { sec, c: c.count, lbc: c.maxLbc }; });
+    return top ? { date: m.date, weekday: m.weekday, ...top } : null;
+  }).filter(Boolean);
+  const mainChain = mains.map((m, i) => {
+    const prev = i ? mains[i - 1] : null;
+    const changed = prev && prev.sec !== m.sec;
+    return `${i ? `<span class="mc-arrow">→</span>` : ""}<span class="mc-item${changed ? " mc-switch" : ""}"><b>${fmtDate(m.date)}</b> ${esc(m.sec)}<small>${m.c}家/${m.lbc}板</small></span>`;
+  }).join("");
+  return `<div class="sf-wrap">
+    <div class="sf-legend"><span><i class="sf-key sf-zero"></i>无</span><span><i class="sf-key sf-low"></i>1-2家</span><span><i class="sf-key sf-mid"></i>4-6家</span><span><i class="sf-key sf-high"></i>8家+（红=资金聚集）</span><span class="sf-hint">角标数字 = 当日最高板</span></div>
+    <div class="sf-scroll"><table class="sf-table"><thead><tr><th class="sf-rowname">板块 / 日期</th>${head}</tr></thead><tbody>${rows}</tbody></table></div>
+    <div class="sf-main"><b>每日主线迁移</b><div class="mc-track">${mainChain}</div></div>
+  </div>`;
+}
+
+// 全市场热门票全景：不限板块，连板股 + 强势首板，标注首封时间/封单/题材
+function hotStocksHTML(hot) {
+  const list = (hot || []).slice(0, 16);
+  if (!list.length) return `<p class="empty-lane">当日无热门票</p>`;
+  return `<div class="hot-scroll"><table class="hot-table">
+    <thead><tr><th>股票</th><th>板块</th><th>高度</th><th>首封</th><th>封单</th><th>炸板</th><th>涨跌</th><th>题材</th></tr></thead>
+    <tbody>${list.map(s => `<tr>
+      <td class="ld-name"><b>${esc(s.name)}</b><small>${esc(s.code)}</small></td>
+      <td>${esc(s.sector || "")}</td>
+      <td class="ld-lbc">${s.lbc}板</td>
+      <td class="hot-seal">${esc(fmtSeal(s.firstSeal))}</td>
+      <td class="num">${s.fund ? (s.fund / 1e8).toFixed(2) + "亿" : "--"}</td>
+      <td class="num">${s.zbc || 0}</td>
+      <td class="num ${s.pct > 0 ? "up" : s.pct < 0 ? "down" : ""}">${s.pct > 0 ? "+" : ""}${(s.pct || 0).toFixed(2)}%</td>
+      <td class="hot-theme">${esc(s.theme || s.tag || "")}</td>
+    </tr>`).join("")}</tbody>
+  </table></div>`;
+}
+
+function leaderPicksFor(data, sel, roles) {
+  const entry = (data.daily || []).find(d => d.date === sel) || {};
+  const drive = entry.drive || {};
+  const picks = [];
+  const push = (code, name, role, key, extra) => {
+    if (!code || picks.some(p => p.code === code) || picks.length >= 6) return;
+    picks.push({ code, name, role, color: DRIVE_COLORS[key], dash: key === "out", ...(extra || {}) });
+  };
+  (roles.flags || []).slice(0, 1).forEach(f => push(f.code, f.name, "龙头", "anchor"));
+  (roles.out || []).slice(0, 1).forEach(f => push(f.code, f.name, "被切换", "out"));
+  (drive.chain || []).forEach(c => push(c.code, c.name, c.same ? "同题材跟风" : "跨题材跟风", c.same ? "same" : "cross", { seal: c.seal, leadMin: c.leadMin }));
+  // 如果带动链不足，用热门票里的跨板块高标补足，保证"全市场、跨板块"
+  (entry.hotStocks || []).forEach(s => {
+    if (picks.length >= 6) return;
+    const isAnchor = picks.some(p => p.code === (drive.anchor || {}).code);
+    push(s.code, s.name, "板块高标", "cross", { seal: s.firstSeal });
+  });
+  return picks;
+}
+
+function leaderIntradaySVG(seriesMap, picks) {
+  const W = 720, H = 300, padL = 46, padR = 14, padT = 14, padB = 26;
+  const pw = W - padL - padR, ph = H - padT - padB;
+  let maxAbs = 4;
+  Object.values(seriesMap).forEach(pts => pts.forEach(p => { maxAbs = Math.max(maxAbs, Math.abs(p[1])); }));
+  const step = maxAbs <= 6 ? 2 : maxAbs <= 12 ? 4 : maxAbs <= 20 ? 5 : 10;
+  const top = Math.ceil(maxAbs / step) * step;
+  const x = slot => padL + slot * pw / 239;
+  const y = v => padT + (top - v) / (top * 2) * ph;
+  const grid = [];
+  for (let v = -top; v <= top; v += step) {
+    const zero = v === 0;
+    grid.push(`<line x1="${padL}" y1="${y(v).toFixed(1)}" x2="${W - padR}" y2="${y(v).toFixed(1)}" stroke="${zero ? "#98989d" : "rgba(0,0,0,.08)"}" stroke-width="${zero ? 1.2 : 1}"${zero ? "" : ' stroke-dasharray="3 3"'}/><text x="${padL - 6}" y="${(y(v) + 3).toFixed(1)}" text-anchor="end" font-size="9" fill="${zero ? "#3a3a3c" : "#98989d"}">${v > 0 ? "+" : ""}${v}%</text>`);
+  }
+  const xt = [[0, "09:30"], [60, "10:30"], [120, "11:30/13:00"], [180, "14:00"], [239, "15:00"]];
+  const xlines = xt.map(([s, t]) => `<text x="${x(s).toFixed(1)}" y="${H - 8}" text-anchor="${s === 0 ? "start" : s === 239 ? "end" : "middle"}" font-size="9" fill="#98989d">${t}</text><line x1="${x(s).toFixed(1)}" y1="${padT}" x2="${x(s).toFixed(1)}" y2="${padT + ph}" stroke="rgba(0,0,0,.05)"/>`);
+  const lines = picks.filter(p => seriesMap[p.code]).map(p => {
+    const pts = seriesMap[p.code].map(pt => `${x(pt[0]).toFixed(1)},${y(pt[1]).toFixed(1)}`).join(" ");
+    return `<polyline points="${pts}" fill="none" stroke="${p.color}" stroke-width="${p.dash ? 1.6 : 2}" ${p.dash ? 'stroke-dasharray="5 3"' : ""} stroke-linejoin="round" stroke-linecap="round"/>`;
+  }).join("");
+  return `<svg viewBox="0 0 ${W} ${H}" style="width:100%;height:auto;display:block" role="img" aria-label="多股分时叠加">
+    <rect x="${padL}" y="${padT}" width="${pw}" height="${ph}" fill="rgba(0,0,0,.015)"/>
+    ${grid.join("")}${xlines.join("")}${lines}
+  </svg>`;
+}
+
+function renderLeaders() {
+  const board = $("#board");
+  $("#board-title").textContent = "高标龙头跟踪 · 带动性 / 资金迁移";
+  $("#board-eyebrow").textContent = "LEADER TRACKING · 带动链 / 板块迁移 / 全市场热门票";
+  if (!state.leaders) board.innerHTML = `<p class="empty-lane board-loading">正在盘点近 15 日旗手、梯队与带动性……</p>`;
+  loadLeaders().then(async data => {
+    if (state.view !== "leaders") return;
+    const latest = data.latest;
+    const days = (data.daily || []).slice().reverse();
+    const sel = state.leadersDay && days.some(d => d.date === state.leadersDay) ? state.leadersDay : latest.date;
+    state.leadersDay = sel;
+    const entry = (data.daily || []).find(d => d.date === sel) || {};
+    const drive = entry.drive || null;
+    const sw = (data.switches || []).find(s => s.date === sel) || null;
+    const flags = (entry.flags || []).map(f => ({ ...f, role: sw ? "新旗" : "旗手" }));
+    const out = sw ? (sw.out || []).map(f => ({ ...f, role: "被切换" })) : [];
+    const roles = { flags, out };
+    // 分时叠加：龙头 + 被切换 + 同题材/跨题材跟风（全市场，最多 6 只）
+    const picks = leaderPicksFor(data, sel, roles);
+    const dayChips = days.map(d => `<button class="day-chip ${d.date === sel ? "is-active" : ""}" data-day="${d.date}">${fmtDate(d.date)}<small>${esc(d.weekday || "")}</small></button>`).join("");
+    const legend = picks.map(p => `<span class="legend-chip"><i style="${p.dash ? `background:transparent;border:1.6px dashed ${p.color}` : `background:${p.color}`}"></i><b>${esc(p.name)}</b><em>${esc(p.role)}</em></span>`).join("");
+    board.innerHTML = `
+      <div class="leader-panel">
+        <div class="leader-hero">
+          <div class="hero-cell"><span>当前空间高度</span><strong>${latest.maxLbc} 板</strong><small>${fmtDate(latest.date)} ${esc(latest.weekday || "")} · 涨停 ${latest.total} 家</small></div>
+          <div class="hero-cell hero-flags"><span>现任旗手${latest.live ? "（今日实时）" : ""}</span><div class="flag-chips">${(latest.flags || []).map(f => `<span class="flag-chip"><b>${esc(f.name)}</b><em>${f.lbc}板</em><small>${esc(f.sector)}</small></span>`).join("") || `<span class="flag-chip is-empty">暂无旗手</span>`}</div></div>
+          <div class="hero-cell"><span>梯队 2板 / 3板 / 4板+</span><strong class="hero-ladder">${latest.ladder.l2} / ${latest.ladder.l3} / ${latest.ladder.l4}</strong><small>断层青黄不接 · 齐整则健康</small></div>
+        </div>
+        <div class="leader-section"><div class="day-chip-row">${dayChips}</div></div>
+        <div class="leader-section"><h3>${fmtDate(sel)} ${esc((data.daily.find(d => d.date === sel) || {}).weekday || "")} · 龙头带动性</h3>${driveCardHTML(drive)}</div>
+        <div class="leader-section"><h3>带动链 · 从龙头首封到跟风跟进（封板时间轴）</h3>${driveChainHTML(drive)}</div>
+        <div class="leader-section"><h3>板块资金迁移 · 近 ${data.days} 日（红=资金聚集，看主线切换）</h3>${sectorFlowHTML(data.sectorFlow)}</div>
+        <div class="leader-section"><h3>当日全市场热门票 · 连板梯队 + 强势首板（不限板块）</h3>${hotStocksHTML(entry.hotStocks)}</div>
+        <div class="leader-section"><h3>${fmtDate(sel)} · 多股分时叠加（谁先拉、谁抢筹、谁跟风）</h3>
+          <div class="legend-row">${legend}</div>
+          <div id="leader-chart" class="leader-chart"><p class="empty-lane board-loading">正在拉取 5 分钟线……</p></div>
+          <div id="leader-chart-note" class="chart-note"></div>
+        </div>
+        <div class="leader-section"><h3>旗手切换链（近 ${data.days} 日，最新在前）</h3>${(data.switches || []).slice().reverse().map(leaderSwitchHTML).join("") || `<p class="empty-lane">窗口内无旗手交接</p>`}</div>
+        <div class="leader-section"><h3>逐日盘点 · 高度 / 龙头 / 带动评分 / 主线板块</h3>
+          <div class="leader-table-wrap"><table class="leader-table">
+            <thead><tr><th>日期</th><th>涨停</th><th>高度</th><th>龙头</th><th>带动</th><th>2/3/4+板</th><th>主线板块</th><th>交接</th></tr></thead>
+            <tbody>${(data.daily || []).slice().reverse().map(d => {
+              const swEv = (data.switches || []).find(s => s.date === d.date);
+              const a = (d.drive && d.drive.anchor) || (d.flags || [])[0] || {};
+              const dr = d.drive || {};
+              const sf = data.sectorFlow || {};
+              const mc = (sf.matrix || []).find(m => m.date === d.date);
+              let topSec = "—";
+              if (mc && mc.cells) {
+                let best = null;
+                Object.entries(mc.cells).forEach(([sec, c]) => { if (!best || c.count > best.c) best = { sec, c: c.count }; });
+                if (best) topSec = `${esc(best.sec)} ${best.c}家`;
+              }
+              return `<tr><td>${fmtDate(d.date)} <small>${esc(d.weekday || "")}</small></td><td class="num">${d.total}</td><td class="num ld-h">${d.maxLbc}</td><td class="ld-flags">${esc(a.name || "—")}${a.lbc ? a.lbc + "板" : ""}</td><td class="num"><span class="drive-mini ${driveGradeClass(dr.score || 0)}">${dr.score || 0}</span></td><td class="num">${d.ladder.l2} / ${d.ladder.l3} / ${d.ladder.l4}</td><td class="ld-flags">${topSec}</td><td class="ld-event">${swEv ? `<span class="switch-badge ${swEv.relation.includes("同题材") ? "sw-same" : swEv.relation.includes("断层") ? "sw-gap" : "sw-cross"}">${esc(swEv.relation)}</span>` : ""}</td></tr>`;
+            }).join("")}</tbody>
+          </table></div>
+        </div>
+        <p class="analysis-foot-note">${esc(data.notice)}<br>${esc(data.source)}；分时为 5 分钟线收盘价对昨收累计涨跌幅（腾讯 m5，覆盖约近 14 个交易日）· 不构成投资建议</p>
+      </div>`;
+    $$("#board .day-chip").forEach(b => b.addEventListener("click", () => { state.leadersDay = b.dataset.day; state.leaderIntraday = {}; renderLeaders(); }));
+    if (!picks.length) {
+      $("#leader-chart").innerHTML = `<p class="empty-lane">当日无可叠加角色</p>`;
+      return;
+    }
+    try {
+      const intraday = await loadLeaderIntraday(sel, picks.map(p => p.code));
+      if (state.view !== "leaders" || state.leadersDay !== sel) return;
+      const seriesMap = intraday.series || {};
+      $("#leader-chart").innerHTML = leaderIntradaySVG(seriesMap, picks);
+      const coverNote = [];
+      picks.forEach(p => { if (!seriesMap[p.code]) coverNote.push(`${esc(p.name)} 无分时数据`); });
+      const earliest = (intraday.coverage || [])[0];
+      if (earliest && earliest > sel) coverNote.push(`${fmtDate(sel)} 早于 5 分钟线覆盖范围（最早 ${fmtDate(earliest)}）`);
+      $("#leader-chart-note").innerHTML = coverNote.length ? `<p class="empty-lane">${coverNote.join("；")}</p>` : "";
+    } catch (error) {
+      $("#leader-chart").innerHTML = `<p class="empty-lane board-loading">${esc(error.message)}</p>`;
+    }
+  }).catch(error => {
+    if (state.view === "leaders") board.innerHTML = `<p class="empty-lane board-loading">${esc(error.message)}<br>点击「刷新行情」重试。</p>`;
+  });
+}
+
 // ---------- 控件 ----------
 $$(".view-tab").forEach(b => b.addEventListener("click", () => {
   state.view = b.dataset.view;
   $$(".view-tab").forEach(x => x.classList.toggle("is-active", x === b));
   closeDrawer();
   document.body.classList.toggle("view-sentiment", state.view === "sentiment");
-  document.body.classList.toggle("view-flow", state.view === "flow");
   history.replaceState(null, "", state.view === "limit" ? location.pathname + location.search : `#${state.view}`);
-  if (state.view === "flow") renderCapitalFlow();
-  else if (state.view === "sentiment") renderSentiment();
+  if (state.view === "sentiment") renderSentiment();
+  else if (state.view === "leaders") renderLeaders();
   else renderBoard();
 }));
 $("#count-filter").addEventListener("change", e => { state.minFive = e.target.checked; renderBoard(); });
@@ -1079,8 +1278,8 @@ $("#strict-filter").addEventListener("change", e => { state.strict = e.target.ch
 $("#heat-filter").addEventListener("change", e => { state.showBreak = e.target.checked; if (state.selected) openDrawer(state.selected.dayIndex, state.selected.sectorName); showToast(state.showBreak ? "板块详情将显示真实炸板记录" : "人气炸板已隐藏"); });
 $("#sort-button").addEventListener("click", e => { state.sort = state.sort === "count" ? "ladder" : "count"; e.currentTarget.textContent = state.sort === "count" ? "家数优先" : "高度优先"; renderBoard(); });
 $("#refresh-button").addEventListener("click", async () => {
-  if (state.view === "flow") {
-    try { await loadCapitalFlow(state.flowType, true); renderCapitalFlow(); showToast("资金流向已刷新"); } catch (e2) { showToast(e2.message); }
+  if (state.view === "leaders") {
+    try { await loadLeaders(true); state.leaderIntraday = {}; renderLeaders(); showToast("高标龙头已刷新"); } catch (e2) { showToast(e2.message); }
     return;
   }
   if (state.view === "sentiment") {
@@ -1127,11 +1326,11 @@ $("#sort-button").textContent = "家数优先";
   }
   loadMarket();
   setInterval(loadMarket, 15000);
-  // 支持 #sentiment / #flow / #sector:板块名 直达（#sector 并入市场情绪页，可分享）
+  // 支持 #leaders / #sentiment / #sector:板块名 直达（#sector 并入市场情绪页，可分享）
   const target = location.hash.replace("#", "");
   const [viewName, viewArg] = target.split(":");
   const aliased = viewName === "sector" ? "sentiment" : viewName;
-  if (["sentiment", "flow"].includes(aliased)) {
+  if (["sentiment", "leaders"].includes(aliased)) {
     const tab = document.querySelector(`[data-view="${aliased}"]`);
     if (tab) tab.click();
     if (viewName === "sector" && viewArg) openSectorDetail(decodeURIComponent(viewArg));
