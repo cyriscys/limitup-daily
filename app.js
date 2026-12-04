@@ -1004,7 +1004,10 @@ async function loadLeaderIntraday(day, codes) {
 }
 
 const LEADER_LEVEL_STYLE = { "在位": "lv-on", "新周期": "lv-new", "分歧": "lv-warn", "退位": "lv-off" };
+// 语义色：仅用于带动性评分条的"同题材/跨题材"维度，不用于分时线
 const DRIVE_COLORS = { anchor: "#d92d20", same: "#f79009", cross: "#0a84ff", out: "#86868b" };
+// 分时叠加：每只股票一个独立颜色（按入图顺序分配），便于一眼区分谁在抢谁的资金
+const STOCK_PALETTE = ["#d92d20", "#0a84ff", "#f79009", "#6941c6", "#00a6b8", "#d6409f", "#b54708", "#1d6f42"];
 function fmtSeal(v) { const s = String(v || "").replace(":", "").padStart(6, "0"); return /^\d{6}$/.test(s) ? s.slice(0, 2) + ":" + s.slice(2, 4) : "--"; }
 
 function leaderSwitchHTML(sw) {
@@ -1137,18 +1140,24 @@ function leaderPicksFor(data, sel, roles) {
   const entry = (data.daily || []).find(d => d.date === sel) || {};
   const drive = entry.drive || {};
   const picks = [];
+  // 每只股票按入图顺序取独立颜色；dash 仅表达"被切换"语义，不再决定颜色
   const push = (code, name, role, key, extra) => {
     if (!code || picks.some(p => p.code === code) || picks.length >= 6) return;
-    picks.push({ code, name, role, color: DRIVE_COLORS[key], dash: key === "out", ...(extra || {}) });
+    const idx = picks.length;
+    picks.push({
+      code, name, role, key,
+      color: STOCK_PALETTE[idx % STOCK_PALETTE.length],
+      dash: key === "out",
+      ...(extra || {}),
+    });
   };
-  (roles.flags || []).slice(0, 1).forEach(f => push(f.code, f.name, "龙头", "anchor"));
-  (roles.out || []).slice(0, 1).forEach(f => push(f.code, f.name, "被切换", "out"));
-  (drive.chain || []).forEach(c => push(c.code, c.name, c.same ? "同题材跟风" : "跨题材跟风", c.same ? "same" : "cross", { seal: c.seal, leadMin: c.leadMin }));
+  (roles.flags || []).slice(0, 1).forEach(f => push(f.code, f.name, "龙头", "anchor", { board: f.sector }));
+  (roles.out || []).slice(0, 1).forEach(f => push(f.code, f.name, "被切换", "out", { board: f.sector }));
+  (drive.chain || []).forEach(c => push(c.code, c.name, c.same ? "同题材跟风" : "跨题材跟风", c.same ? "same" : "cross", { seal: c.seal, leadMin: c.leadMin, board: c.board || c.sector }));
   // 如果带动链不足，用热门票里的跨板块高标补足，保证"全市场、跨板块"
   (entry.hotStocks || []).forEach(s => {
     if (picks.length >= 6) return;
-    const isAnchor = picks.some(p => p.code === (drive.anchor || {}).code);
-    push(s.code, s.name, "板块高标", "cross", { seal: s.firstSeal });
+    push(s.code, s.name, "板块高标", "cross", { seal: s.firstSeal, board: s.sector });
   });
   return picks;
 }
@@ -1169,13 +1178,20 @@ function leaderIntradaySVG(seriesMap, picks) {
   }
   const xt = [[0, "09:30"], [60, "10:30"], [120, "11:30/13:00"], [180, "14:00"], [239, "15:00"]];
   const xlines = xt.map(([s, t]) => `<text x="${x(s).toFixed(1)}" y="${H - 8}" text-anchor="${s === 0 ? "start" : s === 239 ? "end" : "middle"}" font-size="9" fill="#98989d">${t}</text><line x1="${x(s).toFixed(1)}" y1="${padT}" x2="${x(s).toFixed(1)}" y2="${padT + ph}" stroke="rgba(0,0,0,.05)"/>`);
-  const lines = picks.filter(p => seriesMap[p.code]).map(p => {
+  const drawn = picks.filter(p => seriesMap[p.code] && seriesMap[p.code].length);
+  // 末端标签按末值错开，避免多只票重叠看不清
+  const endLabels = drawn.map((p, i) => {
+    const last = seriesMap[p.code][seriesMap[p.code].length - 1];
+    const ly = Math.max(padT + 8, Math.min(padT + ph - 4, y(last[1]) + 3 - (i % 2) * 7));
+    return `<text x="${W - padR - 2}" y="${ly.toFixed(1)}" text-anchor="end" font-size="9" font-weight="600" fill="${p.color}">${esc(p.name)}</text>`;
+  }).join("");
+  const lines = drawn.map(p => {
     const pts = seriesMap[p.code].map(pt => `${x(pt[0]).toFixed(1)},${y(pt[1]).toFixed(1)}`).join(" ");
-    return `<polyline points="${pts}" fill="none" stroke="${p.color}" stroke-width="${p.dash ? 1.6 : 2}" ${p.dash ? 'stroke-dasharray="5 3"' : ""} stroke-linejoin="round" stroke-linecap="round"/>`;
+    return `<polyline points="${pts}" fill="none" stroke="${p.color}" stroke-width="${p.dash ? 1.8 : 2.1}" ${p.dash ? 'stroke-dasharray="5 3"' : ""} stroke-linejoin="round" stroke-linecap="round"/>`;
   }).join("");
   return `<svg viewBox="0 0 ${W} ${H}" style="width:100%;height:auto;display:block" role="img" aria-label="多股分时叠加">
     <rect x="${padL}" y="${padT}" width="${pw}" height="${ph}" fill="rgba(0,0,0,.015)"/>
-    ${grid.join("")}${xlines.join("")}${lines}
+    ${grid.join("")}${xlines.join("")}${lines}${endLabels}
   </svg>`;
 }
 
@@ -1199,7 +1215,7 @@ function renderLeaders() {
     // 分时叠加：龙头 + 被切换 + 同题材/跨题材跟风（全市场，最多 6 只）
     const picks = leaderPicksFor(data, sel, roles);
     const dayChips = days.map(d => `<button class="day-chip ${d.date === sel ? "is-active" : ""}" data-day="${d.date}">${fmtDate(d.date)}<small>${esc(d.weekday || "")}</small></button>`).join("");
-    const legend = picks.map(p => `<span class="legend-chip"><i style="${p.dash ? `background:transparent;border:1.6px dashed ${p.color}` : `background:${p.color}`}"></i><b>${esc(p.name)}</b><em>${esc(p.role)}</em></span>`).join("");
+    const legend = picks.map(p => `<span class="legend-chip"><i style="${p.dash ? `background:transparent;border:1.8px dashed ${p.color}` : `background:${p.color}`}"></i><b style="color:${p.color}">${esc(p.name)}</b><em>${esc(p.role)}${p.board ? ` · ${esc(p.board)}` : ""}</em></span>`).join("");
     board.innerHTML = `
       <div class="leader-panel">
         <div class="leader-hero">
